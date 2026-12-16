@@ -79,14 +79,20 @@ export function pickSevallaDomain(domains = []) {
   return pool[0].name;
 }
 
-export function normalizeSevallaApp(app, domains, latestDeployment) {
+/** Console deep link. The dashboard routes by the app's system name, and wants the company on the query string. */
+export function sevallaConsoleUrl(app, companyId) {
+  const base = `https://app.sevalla.com/app/${encodeURIComponent(app.name)}/overview`;
+  return companyId ? `${base}?idCompany=${encodeURIComponent(companyId)}` : base;
+}
+
+export function normalizeSevallaApp(app, domains, latestDeployment, companyId = null) {
   const domain = pickSevallaDomain(domains);
   return {
     id: `sevalla:${app.id}`,
     provider: 'sevalla',
     name: app.display_name || app.name,
     url: domain ? `https://${domain}` : null,
-    dashboardUrl: `https://app.sevalla.com/applications/${app.id}`,
+    dashboardUrl: sevallaConsoleUrl(app, companyId),
     suspended: Boolean(app.is_suspended),
     deploy: {
       status: normalizeSevallaStatus(app.status),
@@ -125,6 +131,22 @@ async function sevallaListAll(path, apiKey) {
   return items;
 }
 
+let cachedSevallaCompanyId;
+
+/** The list endpoint omits company_id; one get-application call reveals it, and it never changes for a key. */
+async function sevallaCompanyId(apps, apiKey) {
+  if (process.env.SEVALLA_COMPANY_ID) return process.env.SEVALLA_COMPANY_ID;
+  if (cachedSevallaCompanyId !== undefined) return cachedSevallaCompanyId;
+  if (!apps.length) return null;
+  try {
+    const detail = await sevallaGet(`/applications/${apps[0].id}`, apiKey);
+    cachedSevallaCompanyId = detail?.company_id || null;
+  } catch {
+    cachedSevallaCompanyId = null;
+  }
+  return cachedSevallaCompanyId;
+}
+
 export async function fetchSevallaApps() {
   const apiKey = process.env.SEVALLA_API_KEY;
   if (!apiKey) return { configured: false, apps: [] };
@@ -133,19 +155,25 @@ export async function fetchSevallaApps() {
     // Preview apps are per-branch throwaways; the status page is about the real ones.
     .filter((a) => a.type !== 'previewApp');
 
-  const enriched = await Promise.all(
-    apps.map(async (app) => {
-      const [domains, deployments] = await Promise.allSettled([
-        sevallaGet(`/applications/${app.id}/domains?limit=100`, apiKey),
-        sevallaGet(`/applications/${app.id}/deployments?limit=1`, apiKey),
-      ]);
-      const domainList = domains.status === 'fulfilled' ? domains.value?.data || [] : [];
-      const latest = deployments.status === 'fulfilled' ? deployments.value?.data?.[0] || null : null;
-      return normalizeSevallaApp(app, domainList, latest);
-    })
-  );
+  const [companyId, enriched] = await Promise.all([
+    sevallaCompanyId(apps, apiKey),
+    Promise.all(
+      apps.map(async (app) => {
+        const [domains, deployments] = await Promise.allSettled([
+          sevallaGet(`/applications/${app.id}/domains?limit=100`, apiKey),
+          sevallaGet(`/applications/${app.id}/deployments?limit=1`, apiKey),
+        ]);
+        const domainList = domains.status === 'fulfilled' ? domains.value?.data || [] : [];
+        const latest = deployments.status === 'fulfilled' ? deployments.value?.data?.[0] || null : null;
+        return { app, domainList, latest };
+      })
+    ),
+  ]);
 
-  return { configured: true, apps: enriched };
+  return {
+    configured: true,
+    apps: enriched.map(({ app, domainList, latest }) => normalizeSevallaApp(app, domainList, latest, companyId)),
+  };
 }
 
 // ---------------------------------------------------------------------------
