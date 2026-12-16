@@ -113,7 +113,12 @@ function AppCard({ app }) {
   if (app.suspended) healthLine = 'Suspended on ' + provider.label
   else if (health.state === 'unknown') healthLine = health.error || 'No public URL to check'
   else if (health.state === 'down') healthLine = health.error || 'Not responding'
-  else healthLine = `HTTP ${health.httpStatus} · ${health.latencyMs} ms`
+  else if (health.state === 'degraded' && health.error) healthLine = health.error
+  else {
+    healthLine = `HTTP ${health.httpStatus} · ${health.latencyMs} ms`
+    // Say which endpoint answered when it was not the home page, so a /healthz check is visible as such.
+    if (health.path && health.path !== '/') healthLine += ` · ${health.path}`
+  }
 
   return (
     <div className={`bg-white shadow-sm border-l-4 ${meta.ring} p-5 flex flex-col gap-3`}>

@@ -91,6 +91,7 @@ export function normalizeSevallaApp(app, domains, latestDeployment, companyId = 
     id: `sevalla:${app.id}`,
     provider: 'sevalla',
     name: app.display_name || app.name,
+    systemName: app.name,
     url: domain ? `https://${domain}` : null,
     dashboardUrl: sevallaConsoleUrl(app, companyId),
     suspended: Boolean(app.is_suspended),
@@ -241,6 +242,7 @@ export function normalizeVercelProject(project, teamSlug) {
     id: `vercel:${project.id}`,
     provider: 'vercel',
     name: project.name,
+    systemName: project.name,
     url: domain ? `https://${domain}` : null,
     dashboardUrl: teamSlug
       ? `https://vercel.com/${teamSlug}/${project.name}`
@@ -306,15 +308,54 @@ export async function fetchVercelApps() {
 // Live HTTP health check
 // ---------------------------------------------------------------------------
 
+// Paths tried, in order, when "/" answers 404 or 405. API-only services such as the
+// MCP servers and webhooks have no home page, but most expose one of these.
+export const HEALTH_PATHS = ['/healthz', '/health', '/api/health'];
+
+/**
+ * Per-app health path overrides from STATUS_HEALTH_PATHS, e.g.
+ *   "shipstation-mcp-labels=/mcp/ping, Waypost MCP=/healthz"
+ * Keys match an app's display name, system name or hostname, case-insensitively.
+ */
+export function parseHealthOverrides(raw = process.env.STATUS_HEALTH_PATHS) {
+  const map = new Map();
+  if (!raw) return map;
+  for (const entry of raw.split(',')) {
+    const eq = entry.indexOf('=');
+    if (eq < 1) continue;
+    const key = entry.slice(0, eq).trim().toLowerCase();
+    let path = entry.slice(eq + 1).trim();
+    if (!key || !path) continue;
+    if (!path.startsWith('/')) path = `/${path}`;
+    map.set(key, path);
+  }
+  return map;
+}
+
+export function healthPathFor(app, overrides) {
+  if (!overrides?.size) return null;
+  const host = (() => {
+    try {
+      return app.url ? new URL(app.url).host : null;
+    } catch {
+      return null;
+    }
+  })();
+  for (const key of [app.name, app.systemName, host]) {
+    if (key && overrides.has(String(key).toLowerCase())) return overrides.get(String(key).toLowerCase());
+  }
+  return null;
+}
+
 export function classifyHealth(httpStatus) {
   if (httpStatus == null) return 'down';
   if (httpStatus >= 500) return 'degraded';
-  // 2xx/3xx/4xx all mean the app answered. A 401/403/404 on "/" is still "up".
+  // 2xx/3xx/4xx all mean the app answered. A 401/403 on "/" is an app that is up but private.
   return 'up';
 }
 
-export async function checkHealth(url, timeoutMs = HEALTH_TIMEOUT_MS) {
-  if (!url) return { state: 'unknown', httpStatus: null, latencyMs: null, error: 'No public URL' };
+/** One GET; returns { status, latencyMs } or throws (network error / timeout). */
+async function probe(url, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const started = Date.now();
@@ -323,7 +364,7 @@ export async function checkHealth(url, timeoutMs = HEALTH_TIMEOUT_MS) {
       method: 'GET',
       redirect: 'follow',
       signal: controller.signal,
-      headers: { 'User-Agent': 'hemlock-oak-status/1.0', Accept: 'text/html,*/*' },
+      headers: { 'User-Agent': 'hemlock-oak-status/1.0', Accept: 'application/json,text/html,*/*' },
     });
     // Only the status line matters. Cancel the body to free the socket.
     try {
@@ -331,22 +372,81 @@ export async function checkHealth(url, timeoutMs = HEALTH_TIMEOUT_MS) {
     } catch {
       /* ignore */
     }
-    const latencyMs = Date.now() - started;
-    return { state: classifyHealth(res.status), httpStatus: res.status, latencyMs, error: null };
-  } catch (err) {
-    const latencyMs = Date.now() - started;
-    const timedOut = err?.name === 'AbortError';
-    return {
-      state: 'down',
-      httpStatus: null,
-      latencyMs,
-      error: timedOut
-        ? `Timed out after ${Math.round(timeoutMs / 1000)}s`
-        : err?.cause?.code || err?.message || 'Request failed',
-    };
+    return { status: res.status, latencyMs: Date.now() - started };
   } finally {
     clearTimeout(timer);
   }
+}
+
+function failure(err, timeoutMs, latencyMs, path) {
+  const timedOut = err?.name === 'AbortError';
+  return {
+    state: 'down',
+    httpStatus: null,
+    latencyMs,
+    path,
+    error: timedOut
+      ? `Timed out after ${Math.round(timeoutMs / 1000)}s`
+      : err?.cause?.code || err?.message || 'Request failed',
+  };
+}
+
+/**
+ * Live check. With an explicit `path`, only that endpoint is consulted and it must return 2xx.
+ * Otherwise "/" is checked first; a 404/405 there triggers the HEALTH_PATHS probe, and an app
+ * that answers 404 everywhere is reported as `unknown` rather than `up`, since a platform edge
+ * returns the same 404 for an app that is not running at all.
+ */
+export async function checkHealth(url, { path = null, timeoutMs = HEALTH_TIMEOUT_MS } = {}) {
+  if (!url) return { state: 'unknown', httpStatus: null, latencyMs: null, path: null, error: 'No public URL' };
+  const base = url.replace(/\/+$/, '');
+  const started = Date.now();
+
+  if (path) {
+    try {
+      const { status, latencyMs } = await probe(`${base}${path}`, timeoutMs);
+      if (status >= 200 && status < 300) return { state: 'up', httpStatus: status, latencyMs, path, error: null };
+      return {
+        state: 'degraded',
+        httpStatus: status,
+        latencyMs,
+        path,
+        error: `Health endpoint ${path} returned ${status}`,
+      };
+    } catch (err) {
+      return failure(err, timeoutMs, Date.now() - started, path);
+    }
+  }
+
+  let root;
+  try {
+    root = await probe(base, timeoutMs);
+  } catch (err) {
+    return failure(err, timeoutMs, Date.now() - started, '/');
+  }
+  if (root.status !== 404 && root.status !== 405) {
+    return { state: classifyHealth(root.status), httpStatus: root.status, latencyMs: root.latencyMs, path: '/', error: null };
+  }
+
+  // No home page. Look for a health endpoint before deciding anything.
+  for (const candidate of HEALTH_PATHS) {
+    try {
+      const { status, latencyMs } = await probe(`${base}${candidate}`, timeoutMs);
+      if (status >= 200 && status < 300) return { state: 'up', httpStatus: status, latencyMs, path: candidate, error: null };
+      if (status >= 500) {
+        return { state: 'degraded', httpStatus: status, latencyMs, path: candidate, error: `${candidate} returned ${status}` };
+      }
+    } catch (err) {
+      return failure(err, timeoutMs, Date.now() - started, candidate);
+    }
+  }
+  return {
+    state: 'unknown',
+    httpStatus: root.status,
+    latencyMs: root.latencyMs,
+    path: '/',
+    error: `Responds ${root.status}, no health endpoint found`,
+  };
 }
 
 /** Rolls deploy status, suspension and the live check into one headline state for a card. */
