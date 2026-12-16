@@ -5,6 +5,8 @@ import {
   fetchVercelApps,
   checkHealth,
   overallState,
+  parseHealthOverrides,
+  healthPathFor,
 } from './_providers.js';
 
 // Fan-out to two provider APIs plus one live check per app; give it more than the default budget.
@@ -45,11 +47,12 @@ export default async function handler(req, res) {
   ];
 
   // Live checks run in parallel; each has its own timeout so one slow app can't stall the page.
+  const overrides = parseHealthOverrides();
   const healths = await Promise.all(
     apps.map((app) =>
       app.suspended
-        ? Promise.resolve({ state: 'down', httpStatus: null, latencyMs: null, error: 'Suspended' })
-        : checkHealth(app.url)
+        ? Promise.resolve({ state: 'down', httpStatus: null, latencyMs: null, path: null, error: 'Suspended' })
+        : checkHealth(app.url, { path: healthPathFor(app, overrides) })
     )
   );
 
