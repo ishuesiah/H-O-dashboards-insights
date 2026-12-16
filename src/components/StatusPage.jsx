@@ -103,7 +103,9 @@ function AppCard({ app }) {
   const provider = PROVIDER_META[app.provider] || { label: app.provider, badge: 'bg-gray-500 text-white' }
   const health = app.health || {}
   const deploy = app.deploy || {}
-  const deployLabel = DEPLOY_LABEL[deploy.status] || DEPLOY_LABEL.unknown
+  // For states we don't map (e.g. Vercel BLOCKED), the raw provider value says more than a placeholder.
+  const deployLabel =
+    deploy.status === 'other' && deploy.raw ? `Deploy ${String(deploy.raw).toLowerCase()}` : DEPLOY_LABEL[deploy.status] || DEPLOY_LABEL.unknown
   const deployTone =
     deploy.status === 'failed' ? 'text-ho-burgundy' : deploy.status === 'building' ? 'text-amber-700' : 'text-ho-charcoal/70'
 
